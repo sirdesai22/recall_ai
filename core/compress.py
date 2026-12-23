@@ -1,9 +1,8 @@
-import os, sqlite3, datetime, lancedb, ollama
+import os, sqlite3, datetime, lancedb
+from models import embed, chat, EMBED_DIM
 
 DB_PATH = "frames.db"
 LANCEDB_PATH = "lancedb"
-EMBED_MODEL = "nomic-embed-text"
-LLM_MODEL = "llama3"
 SESSION_GAP = 300
 MIN_FRAMES = 3
 SUMMARY_WORD_CAP = 3000
@@ -54,15 +53,7 @@ def summarise_session(session):
         f"Screen content:\n{text}"
     )
 
-    resp = ollama.chat(model=LLM_MODEL, messages=[
-        {"role": "user", "content": prompt},
-    ])
-    return resp["message"]["content"].strip()
-
-
-def embed_text(text):
-    resp = ollama.embed(model=EMBED_MODEL, input=text)
-    return resp["embeddings"][0]
+    return chat([{"role": "user", "content": prompt}])
 
 
 def ensure_summaries_table(conn):
@@ -84,7 +75,7 @@ def ensure_summaries_lancedb(db):
         tbl = db.open_table("summaries")
     except Exception:
         tbl = db.create_table("summaries", [
-            {"vector": [0.0] * 768, "chunk_text": "", "frame_id": 0,
+            {"vector": [0.0] * EMBED_DIM, "chunk_text": "", "frame_id": 0,
              "timestamp": 0.0, "app_name": "", "window_title": "",
              "is_summary": True}
         ], mode="overwrite")
@@ -132,7 +123,7 @@ def run_compression():
         )
         summary_id = cur.lastrowid
 
-        embedding = embed_text(summary)
+        embedding = embed([summary])[0]
         vec_tbl.add([{
             "vector": embedding,
             "chunk_text": summary,
@@ -153,6 +144,18 @@ def run_compression():
 
     conn.close()
     print(f"[compress] done — {len(sessions)} sessions compressed", flush=True)
+
+
+def optimize_vector_store():
+    db = lancedb.connect(LANCEDB_PATH)
+    for name in db.list_tables().tables:
+        tbl = db.open_table(name)
+        if tbl.count_rows() == 0:
+            continue
+        if not any(idx.columns == ["timestamp"] for idx in tbl.list_indices()):
+            tbl.create_scalar_index("timestamp")
+        tbl.optimize(cleanup_older_than=datetime.timedelta(days=1))
+        print(f"[optimize] {name}: {tbl.count_rows()} rows, {len(tbl.list_versions())} versions kept", flush=True)
 
 
 def delete_frame_files(frame_paths):

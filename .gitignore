@@ -1,9 +1,9 @@
 core/.venv/
-core/__pycache__/
+__pycache__/
+core/frames.db*
 core/frames/
-core/frames.db
+core/model_cache/
 core/lancedb/
-core/frame*.png
 app/node_modules/
 app/dist/
 .DS_Store

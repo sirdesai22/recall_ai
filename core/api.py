@@ -1,10 +1,12 @@
-import threading, time, datetime, sqlite3
+import threading, time, datetime, sqlite3, json
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from query import search
+from query import retrieve, answer_messages
+from models import chat_stream
 from capture import CaptureEngine, DB_PATH
-from compress import run_compression, purge_range
+from compress import run_compression, optimize_vector_store, purge_range
 
 app = FastAPI()
 app.add_middleware(
@@ -39,10 +41,11 @@ def compression_loop():
         delay = seconds_until_midnight()
         print(f"[compress] sleeping {delay:.0f}s until midnight", flush=True)
         time.sleep(delay)
-        try:
-            run_compression()
-        except Exception as e:
-            print(f"[compress] error: {e}", flush=True)
+        for job in (run_compression, optimize_vector_store):
+            try:
+                job()
+            except Exception as e:
+                print(f"[{job.__name__}] error: {e}", flush=True)
 
 
 @app.get("/status")
@@ -58,7 +61,17 @@ def search_route(req: SearchRequest):
         # end date is inclusive: advance to end of that day
         end_dt = datetime.datetime.fromisoformat(req.end_date)
         end_ts = (end_dt + datetime.timedelta(days=1)).timestamp()
-    return search(req.query, start_ts=start_ts, end_ts=end_ts)
+    results, time_range = retrieve(req.query, start_ts=start_ts, end_ts=end_ts)
+
+    def stream():
+        yield json.dumps({"results": results}) + "\n"
+        if not results:
+            yield json.dumps({"token": "No relevant results found."}) + "\n"
+            return
+        for token in chat_stream(answer_messages(req.query, results, time_range)):
+            yield json.dumps({"token": token}) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
 @app.post("/pause")

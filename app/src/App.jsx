@@ -83,9 +83,21 @@ function App() {
           end_date: filterEnd || null,
         }),
       });
-      const data = await res.json();
-      setAnswer(data.answer || "");
-      setResults(data.results || []);
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.results) { setResults(msg.results); setLoading(false); }
+          if (msg.token) setAnswer(a => a + msg.token);
+        }
+      }
     } catch (err) { console.error(err); }
     finally { setLoading(false); }
   }
