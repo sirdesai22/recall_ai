@@ -15,10 +15,18 @@ _llm = None
 _unload_timer = None
 
 
+_embedder_lock = threading.Lock()
+
+
 @cache
-def _embedder():
+def _load_embedder():
     from fastembed import TextEmbedding
     return TextEmbedding(EMBED_MODEL, cache_dir=EMBED_CACHE)
+
+
+def _embedder():
+    with _embedder_lock:
+        return _load_embedder()
 
 
 def embed(texts: list[str]) -> list[list[float]]:

@@ -6,7 +6,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from query import retrieve, answer_messages
 from models import chat_stream
-from capture import CaptureEngine, DB_PATH
+from capture import CaptureEngine, DB_PATH, run_sync
 from compress import run_compression, optimize_vector_store, purge_range
 
 app = FastAPI()
@@ -42,7 +42,7 @@ def compression_loop():
         delay = seconds_until_midnight()
         print(f"[compress] sleeping {delay:.0f}s until midnight", flush=True)
         time.sleep(delay)
-        for job in (run_compression, optimize_vector_store):
+        for job in (run_compression, run_sync, optimize_vector_store):
             try:
                 job()
             except Exception as e:

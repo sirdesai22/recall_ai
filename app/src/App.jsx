@@ -123,12 +123,16 @@ function App() {
   async function doPurge() {
     if (!purgeStart || !purgeEnd) return;
     try {
-      await fetch("http://localhost:8765/purge", {
+      const res = await fetch("http://localhost:8765/purge", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ start_date: purgeStart, end_date: purgeEnd }),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setShowPurge(false);
-    } catch (err) { console.error(err); }
+    } catch (err) {
+      console.error(err);
+      alert(`Purge failed (${err.message}). Nothing was confirmed deleted; try again.`);
+    }
   }
 
   const typing = query.length > 0;

@@ -92,8 +92,6 @@ def run_compression():
 
     vec_db = lancedb.connect(LANCEDB_PATH)
     ensure_summaries_lancedb(vec_db)
-    vec_tbl = vec_db.open_table("summaries")
-    chunks_tbl = vec_db.open_table("chunks")
 
     cutoff = datetime.datetime.now() - datetime.timedelta(days=30)
     rows = conn.execute(
@@ -122,14 +120,18 @@ def run_compression():
         embedding = embed([summary])[0]
         placeholders = ",".join("?" for _ in frame_ids)
         with write_lock:
+            deleted = conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", frame_ids).rowcount
+            if deleted != len(frame_ids):
+                conn.rollback()
+                print(f"[compress] skipped a {app_name} session: some of its frames were purged meanwhile", flush=True)
+                continue
             summary_id = conn.execute(
                 "INSERT INTO summaries (start_timestamp, end_timestamp, app_name, summary_text, frame_count) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (start_ts, end_ts, app_name, summary, len(session)),
             ).lastrowid
-            conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", frame_ids)
             conn.commit()
-            vec_tbl.add([{
+            vec_db.open_table("summaries").add([{
                 "vector": embedding,
                 "chunk_text": summary,
                 "frame_id": None,
@@ -138,7 +140,7 @@ def run_compression():
                 "window_title": "",
                 "is_summary": True,
             }])
-            chunks_tbl.delete(f"frame_id IN ({','.join(str(f) for f in frame_ids)})")
+            vec_db.open_table("chunks").delete(f"frame_id IN ({','.join(str(f) for f in frame_ids)})")
         delete_frame_files(frame_paths)
 
         print(f"[compress] summarised session: {app_name} ({len(session)} frames) → summary_id={summary_id}", flush=True)
@@ -191,8 +193,8 @@ def purge_range(start_ts, end_ts):
         conn.executemany("DELETE FROM frames WHERE id = ?", [(i,) for i in frame_ids])
         conn.executemany("DELETE FROM summaries WHERE id = ?", [(s[0],) for s in summaries])
         conn.commit()
-        if frame_ids:
-            vec_db.open_table("chunks").delete(f"frame_id IN ({','.join(map(str, frame_ids))})")
+        # by time range, not by id, so a retry also clears vectors left by a failed earlier purge
+        vec_db.open_table("chunks").delete(f"timestamp >= {start_ts!r} AND timestamp <= {end_ts!r}")
         for _, s in summaries:
             vec_db.open_table("summaries").delete(f"timestamp >= {s - 0.001} AND timestamp <= {s + 0.001}")
     conn.close()

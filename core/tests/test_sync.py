@@ -15,7 +15,7 @@ def fake_embed(texts):
     return [[1.0] + [0.0] * (capture.EMBED_DIM - 1) for _ in texts]
 
 
-class TestSyncVectors(unittest.TestCase):
+class StoreFixture(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.dir, "frames.db")
@@ -47,6 +47,7 @@ class TestSyncVectors(unittest.TestCase):
         db, _ = capture.init_vector_store()
         capture.sync_vectors(self.conn, db, **kw)
 
+class TestSyncVectors(StoreFixture):
     def test_upgrade_from_old_dimension_reembeds_frames_and_summaries(self):
         old = lancedb.connect(self.lance_path)
         old.create_table("chunks", [{"vector": [0.5] * 768, "chunk_text": "stale", "frame_id": 1,
@@ -93,3 +94,49 @@ class TestSyncVectors(unittest.TestCase):
         compress.purge_range(10.0, 20.0)
         assert self.indexed_frames() == set(range(1, 51)) - set(range(10, 21))
         assert self.conn.execute("SELECT COUNT(*) FROM frames WHERE id BETWEEN 10 AND 20").fetchone()[0] == 0
+
+
+class TestConcurrentWrites(StoreFixture):
+    def test_purge_during_sync_leaves_no_vectors_for_purged_frames(self):
+        import threading
+        reached = threading.Event()
+        calls = {"n": 0}
+
+        def slow(texts):
+            calls["n"] += 1
+            if calls["n"] == 10:
+                reached.set()
+            return fake_embed(texts)
+
+        db, _ = capture.init_vector_store()
+        with mock.patch.object(capture, "embed", slow):
+            worker = threading.Thread(target=capture.sync_vectors,
+                                      args=(sqlite3.connect(self.db_path, check_same_thread=False), db),
+                                      kwargs={"batch": 5})
+            worker.start()
+            reached.wait(5)
+            compress.purge_range(30.0, 50.0)
+            worker.join()
+        assert self.indexed_frames() == set(range(1, 30))
+
+    def test_purge_during_compression_drops_the_session_summary(self):
+        self.sync()
+
+        def summarise_then_user_purges(session):
+            compress.purge_range(0.0, 100.0)
+            return "user typed a bank password"
+
+        with mock.patch.object(compress, "summarise_session", summarise_then_user_purges), \
+             mock.patch.object(compress, "embed", fake_embed):
+            compress.run_compression()
+        texts = [r[0] for r in self.conn.execute("SELECT summary_text FROM summaries")]
+        assert "user typed a bank password" not in texts
+        tbl = lancedb.connect(self.lance_path).open_table("summaries")
+        assert "user typed a bank password" not in capture.column(tbl, "chunk_text")
+
+    def test_purge_retry_clears_vectors_a_failed_purge_left_behind(self):
+        self.sync()
+        self.conn.execute("DELETE FROM frames WHERE timestamp BETWEEN 10 AND 20")  # rows gone, vectors stayed
+        self.conn.commit()
+        compress.purge_range(10.0, 20.0)
+        assert self.indexed_frames() == set(range(1, 51)) - set(range(10, 21))

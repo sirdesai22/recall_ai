@@ -119,12 +119,12 @@ def init_vector_store():
 
 def sync_vectors(conn, db, batch=200):
     """Make LanceDB match frames.db: embed rows that have no vectors, drop vectors whose rows are gone."""
-    chunks = db.open_table("chunks")
     ensure_summaries_table(conn)
     ensure_summaries_lancedb(db)
-    summaries_tbl = db.open_table("summaries")
 
+    # Tables are opened inside the lock: a LanceDB handle does not see rows other handles add later.
     with write_lock:
+        chunks = db.open_table("chunks")
         frame_ids = {r[0] for r in conn.execute("SELECT id FROM frames")}
         indexed = column(chunks, "frame_id")
         orphans = indexed - frame_ids
@@ -141,9 +141,10 @@ def sync_vectors(conn, db, batch=200):
             ).fetchall()
             rows = [row for frame in frames for row in chunk_rows(*frame)]
             if rows:
-                chunks.add(rows)
+                db.open_table("chunks").add(rows)
 
     with write_lock:
+        summaries_tbl = db.open_table("summaries")
         summaries = conn.execute("SELECT start_timestamp, app_name, summary_text FROM summaries").fetchall()
         indexed = column(summaries_tbl, "timestamp")
         stale = indexed - {s[0] for s in summaries}
