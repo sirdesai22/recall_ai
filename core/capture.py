@@ -1,5 +1,6 @@
 import mss, time, sqlite3, threading
 from PIL import Image
+import objc
 from AppKit import NSWorkspace
 import Quartz
 import Vision
@@ -7,7 +8,7 @@ import lancedb
 from ocr import clean_text, chunk_text
 from blocklist import is_sensitive
 from models import embed, EMBED_DIM
-from compress import ensure_summaries_table, ensure_summaries_lancedb
+from compress import ensure_summaries_table, ensure_summaries_lancedb, write_lock
 
 DB_PATH = "frames.db"
 LANCEDB_PATH = "lancedb"
@@ -99,41 +100,70 @@ def create_chunks_table(db):
     return tbl
 
 
-def reembed(conn, db):
-    print(f"[reembed] vectors are not {EMBED_DIM}-d; rebuilding them from {DB_PATH}", flush=True)
-    if "summaries" in db.list_tables().tables:
-        db.drop_table("summaries")
-    tbl = create_chunks_table(db)
-    rows = []
-    for frame in conn.execute("SELECT id, timestamp, app_name, window_title, raw_text FROM frames").fetchall():
-        rows.extend(chunk_rows(*frame))
-        if len(rows) >= 500:
-            tbl.add(rows)
-            rows = []
-    if rows:
-        tbl.add(rows)
-
-    ensure_summaries_table(conn)
-    summaries = conn.execute("SELECT start_timestamp, app_name, summary_text FROM summaries").fetchall()
-    if summaries:
-        ensure_summaries_lancedb(db)
-        db.open_table("summaries").add([
-            {"vector": vector, "chunk_text": text, "frame_id": None, "timestamp": ts,
-             "app_name": app, "window_title": "", "is_summary": True}
-            for (ts, app, text), vector in zip(summaries, embed([s[2] for s in summaries]))
-        ])
-    print(f"[reembed] done: {tbl.count_rows()} chunks, {len(summaries)} summaries", flush=True)
-    return tbl
+def column(tbl, name):
+    return set(tbl.search().select([name]).limit(None).to_arrow()[name].to_pylist())
 
 
-def init_vector_store(conn):
+def init_vector_store():
     db = lancedb.connect(LANCEDB_PATH)
-    if "chunks" not in db.list_tables().tables:
+    with write_lock:
+        if "chunks" in db.list_tables().tables:
+            tbl = db.open_table("chunks")
+            if tbl.schema.field("vector").type.list_size == EMBED_DIM:
+                return db, tbl
+            print(f"[sync] vectors are not {EMBED_DIM}-d; re-embedding everything from {DB_PATH}", flush=True)
+            if "summaries" in db.list_tables().tables:
+                db.drop_table("summaries")
         return db, create_chunks_table(db)
-    tbl = db.open_table("chunks")
-    if tbl.schema.field("vector").type.list_size != EMBED_DIM:
-        tbl = reembed(conn, db)
-    return db, tbl
+
+
+def sync_vectors(conn, db, batch=200):
+    """Make LanceDB match frames.db: embed rows that have no vectors, drop vectors whose rows are gone."""
+    chunks = db.open_table("chunks")
+    ensure_summaries_table(conn)
+    ensure_summaries_lancedb(db)
+    summaries_tbl = db.open_table("summaries")
+
+    with write_lock:
+        frame_ids = {r[0] for r in conn.execute("SELECT id FROM frames")}
+        indexed = column(chunks, "frame_id")
+        orphans = indexed - frame_ids
+        if orphans:
+            chunks.delete(f"frame_id IN ({','.join(map(str, orphans))})")
+    missing = sorted(frame_ids - indexed)
+    print(f"[sync] {len(missing)} frames to embed, {len(orphans)} stale frames dropped", flush=True)
+    for i in range(0, len(missing), batch):
+        ids = missing[i:i + batch]
+        with write_lock:
+            frames = conn.execute(
+                f"SELECT id, timestamp, app_name, window_title, raw_text FROM frames WHERE id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+            rows = [row for frame in frames for row in chunk_rows(*frame)]
+            if rows:
+                chunks.add(rows)
+
+    with write_lock:
+        summaries = conn.execute("SELECT start_timestamp, app_name, summary_text FROM summaries").fetchall()
+        indexed = column(summaries_tbl, "timestamp")
+        stale = indexed - {s[0] for s in summaries}
+        for ts in stale:
+            summaries_tbl.delete(f"timestamp = {ts!r}")
+        todo = [s for s in summaries if s[0] not in indexed]
+        if todo:
+            summaries_tbl.add([
+                {"vector": vector, "chunk_text": text, "frame_id": None, "timestamp": ts,
+                 "app_name": app, "window_title": "", "is_summary": True}
+                for (ts, app, text), vector in zip(todo, embed([s[2] for s in todo]))
+            ])
+    print(f"[sync] done: {len(todo)} summaries embedded, {len(stale)} stale summaries dropped", flush=True)
+
+
+def run_sync():
+    try:
+        sync_vectors(sqlite3.connect(DB_PATH), lancedb.connect(LANCEDB_PATH))
+    except Exception as e:
+        print(f"[sync] error (will retry on next start): {e}", flush=True)
 
 
 class CaptureEngine:
@@ -192,23 +222,23 @@ class CaptureEngine:
 
         ts = time.time()
         raw_text = ocr(shot)
-        cur = conn.execute(
-            "INSERT INTO frames (timestamp, app_name, window_title, raw_text) VALUES (?, ?, ?, ?)",
-            (ts, app_name, win_title, raw_text),
-        )
-        frame_id = cur.lastrowid
-        conn.commit()
-
-        rows = chunk_rows(frame_id, ts, app_name, win_title, raw_text)
-        if rows:
-            vec_tbl.add(rows)
+        rows = chunk_rows(None, ts, app_name, win_title, raw_text)
+        with write_lock:
+            frame_id = conn.execute(
+                "INSERT INTO frames (timestamp, app_name, window_title, raw_text) VALUES (?, ?, ?, ?)",
+                (ts, app_name, win_title, raw_text),
+            ).lastrowid
+            conn.commit()
+            if rows:
+                vec_tbl.add([{**row, "frame_id": frame_id} for row in rows])
         print(f"embedded {len(rows)} chunks from frame {frame_id}", flush=True)
 
         self._prev_hash = h
 
     def _loop(self):
         conn = init_db()
-        vec_db, vec_tbl = init_vector_store(conn)
+        vec_db, vec_tbl = init_vector_store()
+        threading.Thread(target=run_sync, daemon=True).start()
         self._prev_hash = None
 
         with mss.MSS() as sct:
@@ -216,7 +246,8 @@ class CaptureEngine:
                 self._paused.wait()
                 started = time.monotonic()
                 try:
-                    self._tick(sct, conn, vec_tbl)
+                    with objc.autorelease_pool():
+                        self._tick(sct, conn, vec_tbl)
                 except Exception as e:
                     print(f"[capture] error: {e}", flush=True)
                 time.sleep(max(0.0, INTERVAL - (time.monotonic() - started)))

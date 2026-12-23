@@ -32,7 +32,7 @@ def _unload():
     mx.clear_cache()
 
 
-def _generate(messages, on_token):
+def _generate(messages, on_token, stop=None):
     global _llm, _unload_timer
     from mlx_lm import load, stream_generate
     from mlx_lm.sample_utils import make_sampler
@@ -43,6 +43,8 @@ def _generate(messages, on_token):
     model, tokenizer = _llm
     prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
     for response in stream_generate(model, tokenizer, prompt, max_tokens=MAX_TOKENS, sampler=make_sampler(temp=0.0)):
+        if stop and stop.is_set():
+            break
         on_token(response.text)
     _unload_timer = threading.Timer(LLM_IDLE_UNLOAD, _llm_thread.submit, [_unload])
     _unload_timer.daemon = True
@@ -55,9 +57,10 @@ def chat(messages) -> str:
     return "".join(parts).strip()
 
 
-def chat_stream(messages):
+def chat_stream(messages, stop: threading.Event):
+    """Yield answer tokens; generation ends early once the caller sets stop."""
     tokens = queue.Queue()
-    done = _llm_thread.submit(_generate, messages, tokens.put)
+    done = _llm_thread.submit(_generate, messages, tokens.put, stop)
     done.add_done_callback(lambda _: tokens.put(None))
     while (token := tokens.get()) is not None:
         yield token

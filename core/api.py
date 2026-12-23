@@ -2,6 +2,7 @@ import threading, time, datetime, sqlite3, json
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from query import retrieve, answer_messages
 from models import chat_stream
@@ -63,13 +64,21 @@ def search_route(req: SearchRequest):
         end_ts = (end_dt + datetime.timedelta(days=1)).timestamp()
     results, time_range = retrieve(req.query, start_ts=start_ts, end_ts=end_ts)
 
-    def stream():
+    async def stream():
         yield json.dumps({"results": results}) + "\n"
         if not results:
             yield json.dumps({"token": "No relevant results found."}) + "\n"
             return
-        for token in chat_stream(answer_messages(req.query, results, time_range)):
-            yield json.dumps({"token": token}) + "\n"
+        # Async so a client disconnect cancels us at an await and the finally stops generation.
+        stop = threading.Event()
+        tokens = chat_stream(answer_messages(req.query, results, time_range), stop)
+        try:
+            while (token := await run_in_threadpool(next, tokens, None)) is not None:
+                yield json.dumps({"token": token}) + "\n"
+        except Exception as e:
+            yield json.dumps({"error": f"answer failed: {e}"}) + "\n"
+        finally:
+            stop.set()
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 

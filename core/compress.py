@@ -1,4 +1,4 @@
-import os, sqlite3, datetime, lancedb
+import os, sqlite3, datetime, threading, lancedb
 from models import embed, chat, EMBED_DIM
 
 DB_PATH = "frames.db"
@@ -7,6 +7,9 @@ SESSION_GAP = 300
 MIN_FRAMES = 3
 SUMMARY_WORD_CAP = 3000
 TAIL_WORDS = 1000
+
+# Held around every write that must keep frames.db and LanceDB in step.
+write_lock = threading.Lock()
 
 
 def group_into_sessions(rows):
@@ -116,28 +119,26 @@ def run_compression():
         frame_paths = [r["frame_path"] for r in session if r.get("frame_path")]
         frame_ids = [r["id"] for r in session]
 
-        cur = conn.execute(
-            "INSERT INTO summaries (start_timestamp, end_timestamp, app_name, summary_text, frame_count) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (start_ts, end_ts, app_name, summary, len(session)),
-        )
-        summary_id = cur.lastrowid
-
         embedding = embed([summary])[0]
-        vec_tbl.add([{
-            "vector": embedding,
-            "chunk_text": summary,
-            "frame_id": None,
-            "timestamp": start_ts,
-            "app_name": app_name,
-            "window_title": "",
-            "is_summary": True,
-        }])
-
         placeholders = ",".join("?" for _ in frame_ids)
-        conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", frame_ids)
-        chunks_tbl.delete(f"frame_id IN ({','.join(str(f) for f in frame_ids)})")
-        conn.commit()
+        with write_lock:
+            summary_id = conn.execute(
+                "INSERT INTO summaries (start_timestamp, end_timestamp, app_name, summary_text, frame_count) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (start_ts, end_ts, app_name, summary, len(session)),
+            ).lastrowid
+            conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", frame_ids)
+            conn.commit()
+            vec_tbl.add([{
+                "vector": embedding,
+                "chunk_text": summary,
+                "frame_id": None,
+                "timestamp": start_ts,
+                "app_name": app_name,
+                "window_title": "",
+                "is_summary": True,
+            }])
+            chunks_tbl.delete(f"frame_id IN ({','.join(str(f) for f in frame_ids)})")
         delete_frame_files(frame_paths)
 
         print(f"[compress] summarised session: {app_name} ({len(session)} frames) → summary_id={summary_id}", flush=True)
@@ -168,53 +169,33 @@ def delete_frame_files(frame_paths):
             print(f"[cleanup] could not remove {p}: {e}", flush=True)
 
 
-def purge_summaries(conn, vec_db, start_ts, end_ts):
-    # summaries overlap the range if [start,end) of session intersects [start_ts,end_ts]
-    rows = conn.execute(
-        "SELECT id, start_timestamp FROM summaries "
-        "WHERE start_timestamp <= ? AND end_timestamp >= ?",
-        (end_ts, start_ts),
-    ).fetchall()
-    if not rows:
-        return 0
-
-    try:
-        sum_tbl = vec_db.open_table("summaries")
-    except Exception:
-        sum_tbl = None
-
-    for r in rows:
-        s = r["start_timestamp"]
-        if sum_tbl is not None:
-            sum_tbl.delete(f"timestamp >= {s - 0.001} AND timestamp <= {s + 0.001}")
-        conn.execute("DELETE FROM summaries WHERE id = ?", (r["id"],))
-    return len(rows)
-
-
 def purge_range(start_ts, end_ts):
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    ensure_summaries_table(conn)
     vec_db = lancedb.connect(LANCEDB_PATH)
-    chunks_tbl = vec_db.open_table("chunks")
+    ensure_summaries_lancedb(vec_db)
 
-    rows = conn.execute(
-        "SELECT id, frame_path FROM frames WHERE timestamp >= ? AND timestamp <= ?",
-        (start_ts, end_ts),
-    ).fetchall()
-    frame_ids = [r["id"] for r in rows]
-    frame_paths = [r["frame_path"] for r in rows if r["frame_path"]]
+    with write_lock:
+        frames = conn.execute(
+            "SELECT id, frame_path FROM frames WHERE timestamp >= ? AND timestamp <= ?",
+            (start_ts, end_ts),
+        ).fetchall()
+        frame_ids = [f[0] for f in frames]
+        frame_paths = [f[1] for f in frames if f[1]]
+        # a summary overlaps the range if its session [start, end] intersects [start_ts, end_ts]
+        summaries = conn.execute(
+            "SELECT id, start_timestamp FROM summaries WHERE start_timestamp <= ? AND end_timestamp >= ?",
+            (end_ts, start_ts),
+        ).fetchall()
 
-    n_summaries = purge_summaries(conn, vec_db, start_ts, end_ts)
-
-    if not frame_ids:
-        print(f"[purge] no frames in range ({n_summaries} summaries removed)", flush=True)
-        conn.close()
-        return
-
-    placeholders = ",".join("?" for _ in frame_ids)
-    conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", frame_ids)
-    chunks_tbl.delete(f"frame_id IN ({','.join(str(f) for f in frame_ids)})")
-    conn.commit()
+        conn.executemany("DELETE FROM frames WHERE id = ?", [(i,) for i in frame_ids])
+        conn.executemany("DELETE FROM summaries WHERE id = ?", [(s[0],) for s in summaries])
+        conn.commit()
+        if frame_ids:
+            vec_db.open_table("chunks").delete(f"frame_id IN ({','.join(map(str, frame_ids))})")
+        for _, s in summaries:
+            vec_db.open_table("summaries").delete(f"timestamp >= {s - 0.001} AND timestamp <= {s + 0.001}")
     conn.close()
     delete_frame_files(frame_paths)
+    n_summaries = len(summaries)
     print(f"[purge] deleted {len(frame_ids)} frames, {len(frame_paths)} images, {n_summaries} summaries", flush=True)

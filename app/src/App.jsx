@@ -53,6 +53,7 @@ function App() {
   const [purgeEnd, setPurgeEnd] = useState("");
   const [shifted, setShifted] = useState(false);
   const inputRef = useRef(null);
+  const searchRef = useRef(null);
 
   useEffect(() => {
     fetch("http://localhost:8765/capture-status").then(r => r.json()).then(d => {
@@ -73,21 +74,26 @@ function App() {
   async function doSearch() {
     if (!query.trim()) return;
     setShifted(true);
+    searchRef.current?.abort();
+    const search = new AbortController();
+    searchRef.current = search;
     setLoading(true); setAnswer(""); setResults([]); setSearched(true);
     try {
       const res = await fetch("http://localhost:8765/search", {
         method: "POST", headers: { "Content-Type": "application/json" },
+        signal: search.signal,
         body: JSON.stringify({
           query: query.trim(),
           start_date: filterStart || null,
           end_date: filterEnd || null,
         }),
       });
+      if (!res.ok) { setAnswer(`Search failed (HTTP ${res.status}).`); return; }
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let buffer = "";
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || searchRef.current !== search) break;
         buffer += value;
         const lines = buffer.split("\n");
         buffer = lines.pop();
@@ -96,10 +102,14 @@ function App() {
           const msg = JSON.parse(line);
           if (msg.results) { setResults(msg.results); setLoading(false); }
           if (msg.token) setAnswer(a => a + msg.token);
+          if (msg.error) setAnswer(a => `${a}${a ? "\n\n" : ""}${msg.error}`);
         }
       }
-    } catch (err) { console.error(err); }
-    finally { setLoading(false); }
+    } catch (err) {
+      if (err.name !== "AbortError") console.error(err);
+    } finally {
+      if (searchRef.current === search) setLoading(false);
+    }
   }
 
   async function togglePause() {
